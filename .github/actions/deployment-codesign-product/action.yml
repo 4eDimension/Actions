@@ -1779,11 +1779,11 @@ runs:
           esac
         }
 
-        # .4dbase cannot be stapled. Notarizing only the DMG left Gatekeeper saying
-        # "Unnotarized Developer ID" on quarantined ZIP extracts even when opaque
-        # .4DZ signatures were intact (gktool allowed without quarantine, blocked with).
-        # Submit a ditto ZIP of the signed component first so Apple registers CDHash
-        # tickets for the same bytes users download as Argus.zip.
+        # .4dbase cannot be stapled. For components with signed Mach-O (e.g. Argus),
+        # notarizing only the DMG left Gatekeeper saying "Unnotarized Developer ID" on
+        # quarantined ZIP extracts — so we also submit a ditto ZIP to register CDHash
+        # tickets. Project packages (compiled .4DZ only, no Mach-O/bundles) must NOT be
+        # ZIP-notarized: Apple returns Invalid / "no signed executables or bundles".
         case "$product_path" in
           *.4dbase)
             if [[ ! -d "$product_path" ]]; then
@@ -1792,12 +1792,29 @@ runs:
               echo "notarization_status=Failed" >> "$GITHUB_OUTPUT"
               exit 1
             fi
-            COMPONENT_ZIP="${RUNNER_TEMP:-/tmp}/notarize-$(basename "$product_path").zip"
-            rm -f "$COMPONENT_ZIP"
-            log "📦 ditto ZIP du .4dbase pour tickets Gatekeeper (distribution ZIP + quarantaine)…"
-            /usr/bin/ditto -c -k --keepParent "$product_path" "$COMPONENT_ZIP"
-            notary_submit_wait "$COMPONENT_ZIP" "component-zip" 30 || exit 1
-            rm -f "$COMPONENT_ZIP"
+            has_notarizable=0
+            while IFS= read -r -d '' cand; do
+              if file -b "$cand" 2>/dev/null | grep -qiE 'Mach-O'; then
+                has_notarizable=1
+                break
+              fi
+            done < <(find -P "$product_path" -type f \( -path '*/Contents/MacOS/*' -o -name '*.dylib' -o -name '*.bundle' -o -name '*.framework' \) -print0 2>/dev/null)
+            if [[ "$has_notarizable" -eq 0 ]]; then
+              # Also accept nested .app / .framework bundles as notarizable content.
+              if find -P "$product_path" \( -name '*.app' -o -name '*.framework' -o -name '*.bundle' \) -print -quit 2>/dev/null | grep -q .; then
+                has_notarizable=1
+              fi
+            fi
+            if [[ "$has_notarizable" -eq 0 ]]; then
+              log "ℹ️ Skip notarisation ZIP du .4dbase (package projet sans Mach-O/bundle signable) — DMG only"
+            else
+              COMPONENT_ZIP="${RUNNER_TEMP:-/tmp}/notarize-$(basename "$product_path").zip"
+              rm -f "$COMPONENT_ZIP"
+              log "📦 ditto ZIP du .4dbase pour tickets Gatekeeper (distribution ZIP + quarantaine)…"
+              /usr/bin/ditto -c -k --keepParent "$product_path" "$COMPONENT_ZIP"
+              notary_submit_wait "$COMPONENT_ZIP" "component-zip" 30 || exit 1
+              rm -f "$COMPONENT_ZIP"
+            fi
             ;;
         esac
 
