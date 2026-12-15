@@ -65,9 +65,36 @@ runs:
     - name: setup
       id: setup
       run: |
-        echo "dmg_path=${{ inputs.dmg_path }}" >> $GITHUB_OUTPUT
-        curl "${entitlements_url}" -o entitlements.plist -sL
-        echo "entitlements_path=${GITHUB_WORKSPACE}/entitlements.plist" >> $GITHUB_OUTPUT
+        set -euo pipefail
+        echo "dmg_path=${{ inputs.dmg_path }}" >> "$GITHUB_OUTPUT"
+
+        DEST="${GITHUB_WORKSPACE}/entitlements.plist"
+        BUNDLED="${GITHUB_ACTION_PATH}/entitlements.plist"
+
+        # Vendored copy is the source of truth: self-hosted runners sometimes hit
+        # transient DNS (curl exit 6 = Couldn't resolve host) mid-job — AutoTestExec
+        # major(main) failed here in ~40ms with no notarization attempted.
+        if [ ! -f "$BUNDLED" ]; then
+          echo "❌ Bundled entitlements missing: $BUNDLED"
+          exit 1
+        fi
+        cp "$BUNDLED" "$DEST"
+
+        # Best-effort upstream refresh; network flakes must not fail the job.
+        if [ -n "${entitlements_url:-}" ]; then
+          tmp=$(mktemp)
+          if curl -fsSL --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 \
+              "${entitlements_url}" -o "$tmp" \
+            && plutil -lint "$tmp" >/dev/null 2>&1; then
+            mv "$tmp" "$DEST"
+            echo "✅ entitlements.plist refreshed from upstream"
+          else
+            echo "⚠️ Upstream entitlements unreachable — using vendored copy"
+            rm -f "$tmp"
+          fi
+        fi
+
+        echo "entitlements_path=${DEST}" >> "$GITHUB_OUTPUT"
       shell: bash
       env:
         path: ${{ inputs.product_path }}
