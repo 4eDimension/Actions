@@ -1,0 +1,217 @@
+name: Release upload (FTP if ≥2 GiB)
+description: >
+  Upload release assets to GitHub. Files at or above the GitHub Release asset
+  limit (default 2 GiB) are uploaded to the private FTP instead and mentioned
+  in the release notes — the GitHub API rejects them with
+  "size must be less than 2147483648".
+
+inputs:
+  tag_name:
+    description: Release tag (must already exist)
+    required: true
+  files:
+    description: File path(s) or globs, newline-separated (same idea as softprops files)
+    required: true
+  body:
+    description: Optional release body (passed through to softprops for GitHub-bound files)
+    required: false
+    default: ''
+  github_token:
+    description: Token with contents:write for the release
+    required: true
+  ftp_path:
+    description: FTP base URL (trailing slash optional)
+    required: true
+  ftp_login:
+    required: true
+  ftp_password:
+    required: true
+  max_github_bytes:
+    description: GitHub Release asset size limit (bytes)
+    required: false
+    default: '2147483648'
+
+outputs:
+  github_files:
+    description: Newline-separated paths uploaded (or to upload) to GitHub
+    value: ${{ steps.route.outputs.github_files }}
+  ftp_files:
+    description: Newline-separated basenames uploaded to FTP
+    value: ${{ steps.route.outputs.ftp_files }}
+  has_github_files:
+    description: true if any file remains for GitHub
+    value: ${{ steps.route.outputs.has_github_files }}
+
+runs:
+  using: composite
+  steps:
+    - name: Route oversized assets to FTP
+      id: route
+      shell: bash
+      env:
+        FILES_SPEC: ${{ inputs.files }}
+        RELEASE_BODY: ${{ inputs.body }}
+        FTP_PRIVATE_PATH: ${{ inputs.ftp_path }}
+        FTP_PRIVATE_LOGIN: ${{ inputs.ftp_login }}
+        FTP_PRIVATE_PASSWORD: ${{ inputs.ftp_password }}
+        MAX_GITHUB_BYTES: ${{ inputs.max_github_bytes }}
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        TAG_NAME: ${{ inputs.tag_name }}
+      run: |
+        set -euo pipefail
+
+        LIMIT="${MAX_GITHUB_BYTES:-2147483648}"
+        case "$LIMIT" in
+          ''|*[!0-9]*) LIMIT=2147483648 ;;
+        esac
+
+        FTP_BASE="${FTP_PRIVATE_PATH%/}/"
+        shopt -s nullglob
+
+        github_files=()
+        ftp_names=()
+
+        while IFS= read -r pattern || [ -n "${pattern:-}" ]; do
+          pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+          pattern="${pattern%"${pattern##*[![:space:]]}"}"
+          [ -z "$pattern" ] && continue
+          # shellcheck disable=SC2206
+          matches=( $pattern )
+          if [ ${#matches[@]} -eq 0 ] && [ -e "$pattern" ]; then
+            matches=( "$pattern" )
+          fi
+          for f in "${matches[@]}"; do
+            [ -f "$f" ] || continue
+            size=$(stat -f%z "$f" 2>/dev/null || stat -c%s "$f")
+            base=$(basename "$f")
+            mb=$(( size / 1048576 ))
+            if [ "$size" -ge "$LIMIT" ]; then
+              echo "📦 $base is ${mb} MiB (≥ $(( LIMIT / 1048576 )) MiB) — FTP instead of GitHub Release"
+              # No --ftp-pasv: Apple curl rejects it; PASV is already the default.
+              curl --ftp-ssl-reqd --retry 3 --retry-all-errors --retry-delay 2 \
+                --connect-timeout 30 --max-time 3600 \
+                --user "${FTP_PRIVATE_LOGIN}:${FTP_PRIVATE_PASSWORD}" \
+                --upload-file "$f" "${FTP_BASE}${base}"
+              echo "✅ FTP OK: ${FTP_BASE}${base}"
+              ftp_names+=( "$base (${mb} MiB)" )
+            else
+              echo "⬆️  $base is ${mb} MiB — GitHub Release"
+              github_files+=( "$f" )
+            fi
+          done
+        done <<< "$FILES_SPEC"
+
+        body_for_github="${RELEASE_BODY:-}"
+        if [ ${#ftp_names[@]} -gt 0 ]; then
+          note=$'\n\n### Large assets (private FTP)\n'
+          note+=$'GitHub Releases reject assets ≥ 2 GiB. These files were uploaded to the private FTP instead:\n'
+          for n in "${ftp_names[@]}"; do
+            note+="- \`${n}\`"$'\n'
+          done
+          if ! printf '%s' "$body_for_github" | grep -q 'Large assets (private FTP)'; then
+            body_for_github="${body_for_github}${note}"
+          fi
+
+          # Persist note on the release now (covers FTP-only uploads; softprops will
+          # re-apply the same combined body when GitHub files remain).
+          json_get() {
+            # $1 = json, $2 = key — python3/python/node (bash 3.2 / Windows runners)
+            local json="$1" key="$2"
+            if command -v python3 >/dev/null 2>&1; then
+              printf '%s' "$json" | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$key"
+            elif command -v python >/dev/null 2>&1; then
+              printf '%s' "$json" | python -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1]) or "")' "$key"
+            elif command -v node >/dev/null 2>&1; then
+              printf '%s' "$json" | node -e 'let d="";process.stdin.on("data",c=>d+=c);process.stdin.on("end",()=>{const o=JSON.parse(d);const v=o[process.argv[1]];process.stdout.write(v==null?"":String(v))})' "$key"
+            else
+              echo "Need python3/python/node to update release notes" >&2
+              exit 1
+            fi
+          }
+          json_body_payload() {
+            local body="$1"
+            if command -v python3 >/dev/null 2>&1; then
+              printf '%s' "$body" | python3 -c 'import json,sys; print(json.dumps({"body": sys.stdin.read()}))'
+            elif command -v python >/dev/null 2>&1; then
+              printf '%s' "$body" | python -c 'import json,sys; print(json.dumps({"body": sys.stdin.read()}))'
+            elif command -v node >/dev/null 2>&1; then
+              BODY="$body" node -e 'console.log(JSON.stringify({body: process.env.BODY}))'
+            else
+              echo "Need python3/python/node to update release notes" >&2
+              exit 1
+            fi
+          }
+
+          api="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/tags/${TAG_NAME}"
+          release_json=$(curl -fsSL -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "$api")
+          release_id=$(json_get "$release_json" id)
+          current_body=$(json_get "$release_json" body)
+          if printf '%s' "$current_body" | grep -q 'Large assets (private FTP)'; then
+            echo "ℹ️ Release notes already mention FTP large assets"
+          else
+            # Prefer caller body + note when provided; else append to current notes.
+            if [ -n "${RELEASE_BODY:-}" ]; then
+              patch_body="$body_for_github"
+            else
+              patch_body="${current_body}${note}"
+              body_for_github="$patch_body"
+            fi
+            payload=$(json_body_payload "$patch_body")
+            curl -fsSL -X PATCH \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              -d "$payload" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/${release_id}" \
+              >/dev/null
+            echo "✅ Release notes updated with FTP pointers"
+          fi
+        else
+          echo "ℹ️ No oversized assets — nothing sent to FTP"
+        fi
+
+        {
+          echo "has_github_files=$([ ${#github_files[@]} -gt 0 ] && echo true || echo false)"
+          echo "ftp_count=${#ftp_names[@]}"
+          echo "github_files<<EOF"
+          # bash 3.2 + set -u: empty "${arr[@]}" is an unbound error
+          if [ ${#github_files[@]} -gt 0 ]; then
+            printf '%s\n' "${github_files[@]}"
+          fi
+          echo "EOF"
+          echo "ftp_files<<EOF"
+          if [ ${#ftp_names[@]} -gt 0 ]; then
+            printf '%s\n' "${ftp_names[@]}"
+          fi
+          echo "EOF"
+          echo "body_for_github<<EOF"
+          printf '%s' "$body_for_github"
+          echo ""
+          echo "EOF"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Upload assets to GitHub Release
+      id: upload_try1
+      if: steps.route.outputs.has_github_files == 'true'
+      continue-on-error: true
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ inputs.tag_name }}
+        files: ${{ steps.route.outputs.github_files }}
+        body: ${{ steps.route.outputs.body_for_github }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+
+    - name: Upload assets to GitHub Release (retry)
+      if: steps.route.outputs.has_github_files == 'true' && steps.upload_try1.outcome == 'failure'
+      uses: softprops/action-gh-release@v3
+      with:
+        tag_name: ${{ inputs.tag_name }}
+        files: ${{ steps.route.outputs.github_files }}
+        body: ${{ steps.route.outputs.body_for_github }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
