@@ -38,7 +38,8 @@ run_with_timeout() {
   set +e
   wait "${pid}"
   local st=$?
-  set -e
+  # Leave errexit off. With bash 3.2, `set -e` plus `return <nonzero>`
+  # aborts the caller before it can read $? — so macOS runners never retry.
   kill "${watcher}" 2>/dev/null || true
   wait "${watcher}" 2>/dev/null || true
   # 143/137 = terminated by signal
