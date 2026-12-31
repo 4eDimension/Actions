@@ -1,0 +1,52 @@
+name: Release handoff
+description: >
+  Pass files between jobs through a draft GitHub Release of the repository.
+  Drafts create no tag, are only visible to people with write access, and do
+  not count against the GitHub Actions storage quota. Files above the release
+  asset limit are split on upload and joined on download.
+  The job needs the permission "contents: write" (also to read drafts).
+
+inputs:
+  mode:
+    description: upload, download or clean
+    required: true
+  tag:
+    description: Name of the draft (default handoff-<run id>, shared by all the jobs of a run)
+    required: false
+    default: ''
+  files:
+    description: "upload: file paths, newline-separated (an existing file of the same name is replaced)"
+    required: false
+    default: ''
+  delete_files:
+    description: "upload: true to delete the local files once uploaded"
+    required: false
+    default: 'false'
+  names:
+    description: "download: file names by order of preference, newline-separated; the first one available is used"
+    required: false
+    default: ''
+  output:
+    description: "download: destination file"
+    required: false
+    default: ''
+  wait_minutes:
+    description: "download: how long to wait for the file"
+    required: false
+    default: '2'
+  max_age_days:
+    description: "clean: also delete handoff-<run id> drafts left by failed runs, once older than this"
+    required: false
+    default: '7'
+  github_token:
+    description: Token with contents:write
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  name:
+    description: "download: name of the file that was found"
+
+runs:
+  using: node24
+  main: index.js
