@@ -17,7 +17,9 @@ const MAX_ASSET = Number(process.env.HANDOFF_MAX_ASSET || 2000000000); // GitHub
 const PART_SIZE = Number(process.env.HANDOFF_PART_SIZE || 1073741824);
 const RETRY_MS = Number(process.env.HANDOFF_RETRY_MS || 5000);
 const POLL_MS = Number(process.env.HANDOFF_POLL_MS || 15000);
-const IDLE_MS = 120000;
+const IDLE_MS = Number(process.env.HANDOFF_IDLE_MS || 120000);
+// GitHub can take several minutes to answer once it has received a large file.
+const STORE_MS = Number(process.env.HANDOFF_STORE_MS || 900000);
 const ATTEMPTS = 4;
 
 const input = (n) => (process.env[`INPUT_${n.toUpperCase()}`] || '').trim();
@@ -53,7 +55,10 @@ function open(method, url, { headers = {}, auth = true, body, length, file } = {
       res.on('end', () => reject(new HttpError(res.statusCode, method, url, text, Number(res.headers['retry-after']) || 0)));
       res.on('error', reject);
     });
-    req.setTimeout(IDLE_MS, () => req.destroy(new Error(`${method} ${u.host}: no activity for ${IDLE_MS / 1000}s`)));
+    let idle = IDLE_MS;
+    req.setTimeout(idle);
+    req.on('timeout', () => req.destroy(new Error(`${method} ${u.host}: no activity for ${idle / 1000}s`)));
+    if (file) req.on('finish', () => { idle = STORE_MS; req.setTimeout(idle); });
     req.on('error', reject);
     if (file) {
       const src = fs.createReadStream(file.path, { start: file.start, end: file.end });
@@ -129,7 +134,11 @@ async function upload(tag) {
       let first = true;
       await retrying(`upload ${part}`, async () => {
         if (!first) { // a failed upload can leave an incomplete asset
-          for (const a of await api('GET', `/releases/${list[0].id}/assets?per_page=100`)) if (a.name === part) await remove(`/releases/assets/${a.id}`);
+          for (const a of await api('GET', `/releases/${list[0].id}/assets?per_page=100`)) {
+            if (a.name !== part) continue;
+            if (a.state === 'uploaded' && a.size === end - start + 1) return; // stored, only the answer was lost
+            await remove(`/releases/assets/${a.id}`);
+          }
         }
         first = false;
         let res;
